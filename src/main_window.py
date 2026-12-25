@@ -9,12 +9,13 @@ from pynput.keyboard import GlobalHotKeys
 
 from src.constants import BASE_NOTE_TO_KEY, PLAY_MODES
 from src.midi_analyzer import (
-    analyze_midi_file, analyze_midi_range, apply_octave_shift,
-    convert_to_key_sequence, midi_to_note_name,
+    analyze_midi_range, apply_octave_shift, load_midi_file, midi_to_note_name,
 )
 from src.player import MidiPlayer
 from src.playlist_manager import PlaylistManager
 from src.overlay_window import OverlayWindow, _draw_progress
+
+MAX_LOG_LINES = 1000
 
 
 class MidiPlayerUI:
@@ -32,12 +33,12 @@ class MidiPlayerUI:
         # 状態変数
         self.midi_file: str | None = None
         self.midi_info: dict | None = None
-        self.key_sequence: list = []
+        self.events: list[dict] = []      # 選択中の曲の全イベント
+        self.key_event_count: int = 0     # うち現在のマッピングで演奏できる音符数
         self.note_to_key: dict = BASE_NOTE_TO_KEY.copy()
         self.play_mode = tk.StringVar(value='ffxiv')
         self.muted_tracks: set = set()
         self.current_shift: int = 0
-        self._speed_resume_id = None
         self._speed_was_playing = False
         self._player_events: queue.Queue[tuple[str, object]] = queue.Queue()
 
@@ -77,25 +78,34 @@ class MidiPlayerUI:
 
     def _process_player_events(self) -> None:
         """再生スレッドからの通知をTkのメインスレッドで処理する。"""
+        messages: list[str] = []
+        progress = None
+        end_event = None
         try:
-            while True:
+            # 描画を減らすため、溜まった通知はまとめて1回で反映する
+            while end_event is None:
                 event_type, value = self._player_events.get_nowait()
                 if event_type == 'status':
-                    self.log(str(value))
+                    messages.append(value)
                 elif event_type == 'progress':
-                    self._update_progress(float(value))
-                elif event_type == 'finished':
-                    self.on_playback_finished()
-                elif event_type == 'error':
-                    self._on_player_error(str(value))
+                    progress = value
+                else:
+                    end_event = (event_type, value)
         except queue.Empty:
             pass
 
         try:
-            if self.root.winfo_exists():
-                self.root.after(20, self._process_player_events)
-        except tk.TclError:
-            pass
+            if messages:
+                self.log(*messages)
+            if progress is not None:
+                self._set_progress(progress)
+            if end_event is not None:
+                if end_event[0] == 'finished':
+                    self.on_playback_finished()
+                else:
+                    self._on_player_error(end_event[1])
+        finally:
+            self.root.after(20, self._process_player_events)
 
     # ------------------------------------------------------------------
     # UI構築
@@ -212,7 +222,7 @@ class MidiPlayerUI:
         # 再生コントロール
         ctrl_frame = ttk.LabelFrame(
             main_frame,
-            text="再生コントロール (Ctrl+Alt+P=再生/停止, Ctrl+Alt+S=リセット, Ctrl+←/→=前/次)",
+            text="再生コントロール (Ctrl+Alt+P=再生/停止, Ctrl+Alt+S=リセット, Ctrl+Alt+←/→=前/次)",
             padding="10",
         )
         ctrl_frame.grid(row=5, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(0, 10))
@@ -230,7 +240,7 @@ class MidiPlayerUI:
                   orient=tk.HORIZONTAL, length=200).grid(row=0, column=3, padx=(0, 10))
         self.speed_label = ttk.Label(ctrl_frame, text="1.0x")
         self.speed_label.grid(row=0, column=4)
-        self.speed_var.trace('w', self._update_speed_label)
+        self.speed_var.trace_add('write', self._update_speed_label)
 
         self.progress_var = tk.DoubleVar()
         self.progress_bar = tk.Canvas(
@@ -258,7 +268,9 @@ class MidiPlayerUI:
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
         main_frame.columnconfigure(0, weight=1)
-        for row in (2, 3):
+        # 演奏モード追加後の行番号。固定操作欄（音域設定など）は縮めず、
+        # 内容量の多いプレイリストとMIDI情報だけを可変高さにする。
+        for row in (3, 4):
             main_frame.rowconfigure(row, weight=1)
         info_frame.columnconfigure(0, weight=1)
         info_frame.rowconfigure(1, weight=1)
@@ -281,34 +293,44 @@ class MidiPlayerUI:
         )
         if not path:
             return
-        self.file_path_var.set(path)
-        self.midi_file = path
+        if not self._stop_player():
+            return
         self.playlist_mgr.set_single_file(path)
-        self.update_playlist_display()
-        self.analyze_file()
-        self.prev_btn.config(state='normal')
-        self.next_btn.config(state='normal')
-        self.shuffle_btn.config(state='normal')
+        self._enable_playlist_buttons()
+        self._load_current()
         self.log(f"ファイルが選択されました: {os.path.basename(path)}")
 
     def browse_folder(self) -> None:
         folder = filedialog.askdirectory(title="MIDIファイルが含まれるフォルダを選択")
         if not folder:
             return
+        if not self._stop_player():
+            return
         count = self.playlist_mgr.load_folder(folder)
         if count == 0:
+            self._show_stopped()
             messagebox.showinfo("情報", "選択されたフォルダにMIDIファイルが見つかりませんでした。")
             self.log("選択されたフォルダにMIDIファイルがありませんでした。")
             return
 
-        self.midi_file = self.playlist_mgr.current_file
-        self.file_path_var.set(self.midi_file)
-        self.analyze_file()
-        self.update_playlist_display()
-        self.prev_btn.config(state='normal')
-        self.next_btn.config(state='normal')
-        self.shuffle_btn.config(state='normal')
+        self._enable_playlist_buttons()
+        self._load_current()
         self.log(f"フォルダから{count}個のMIDIファイルが見つかりました: {folder}")
+
+    def _enable_playlist_buttons(self) -> None:
+        for button in (self.prev_btn, self.next_btn, self.shuffle_btn):
+            button.config(state='normal')
+
+    def _load_current(self, play: bool = False) -> None:
+        """プレイリストの現在曲を読み込む。再生スレッドの停止後に呼ぶこと。"""
+        self.midi_file = self.playlist_mgr.current_file
+        self.file_path_var.set(self.midi_file or '')
+        self.overlay.set_filename(os.path.basename(self.midi_file or ''))
+        self.analyze_file()
+        if play and self.key_event_count:
+            self._start()
+        else:
+            self._show_stopped()
 
     # ------------------------------------------------------------------
     # MIDI解析
@@ -318,97 +340,101 @@ class MidiPlayerUI:
         return PLAY_MODES[self.play_mode.get()]
 
     def on_mode_change(self) -> None:
-        """演奏モードを切り替え、選択中のMIDIを新しい範囲で再解析する。"""
+        """演奏モードを切り替え、選択中のMIDIを新しい範囲に割り当て直す。"""
         was_playing = self.player.is_playing
-        self.player.stop_and_release()
-        mode_name = 'FFXIVモード' if self.play_mode.get() == 'ffxiv' else 'フルパワーモード'
-        self.log(f"演奏モードを {mode_name} に変更しました。")
+        if not self._stop_player():
+            return
+        self.log(f"演奏モードを {self._mode_name()} に変更しました。")
         if self.midi_file:
-            self.analyze_file()
-            if was_playing and self.key_sequence:
-                self._start()
+            self._refresh_shift()
+        if was_playing and self.key_event_count:
+            self._start()
+        else:
+            self._show_stopped()
+
+    def _mode_name(self) -> str:
+        return 'FFXIVモード' if self.play_mode.get() == 'ffxiv' else 'フルパワーモード'
 
     def analyze_file(self) -> None:
         """現在の midi_file を解析してUIを更新"""
         if not self.midi_file:
             return
 
-        self.player.current_event_index = 0
-        self.player.seek_target_time = None
-        self.progress_var.set(0)
-        if self.overlay.is_open():
-            self.overlay.set_progress(0)
+        self._clear_song()
+        self.muted_tracks.clear()
+        self.player.position = 0.0
+        self._set_progress(0)
 
         try:
             self.log("MIDIファイルを解析中...")
-            base_mapping = self._base_mapping()
-            range_min = min(base_mapping)
-            range_max = max(base_mapping)
-
-            if self.auto_transpose.get():
-                shift, logs = analyze_midi_range(
-                    self.midi_file, range_min, range_max
-                )
-                for msg in logs:
-                    self.log(msg)
-                self.current_shift = shift
-            else:
-                shift = 0
-                self.current_shift = 0
-                self.log("元のメジャーで再生します（シフトなし）")
-
-            self.note_to_key, map_logs = apply_octave_shift(shift, base_mapping)
-            for msg in map_logs:
-                self.log(msg)
-
-            self.midi_info = analyze_midi_file(self.midi_file)
-            self.key_sequence = convert_to_key_sequence(self.midi_file, self.note_to_key)
-            self.muted_tracks.clear()
-
-            self._display_midi_info()
+            self.root.update_idletasks()
+            self.midi_info, self.events = load_midi_file(self.midi_file)
+            self._refresh_shift()
             self._display_track_info()
-            self._update_transpose_status()
-
             self.play_btn.config(state='normal')
-            self.log(f"解析完了：{len(self.key_sequence)}個のキーイベントが見つかりました。")
+            self.log(f"解析完了：{self.key_event_count}個のキーイベントが見つかりました。")
 
         except Exception as e:
-            messagebox.showerror("エラー", f"ファイル解析中にエラーが発生しました:\n{e}")
+            self._clear_song()
             self.log(f"エラー: {e}")
+            messagebox.showerror("エラー", f"ファイル解析中にエラーが発生しました:\n{e}")
+
+    def _clear_song(self) -> None:
+        """曲データを消す（解析失敗時に前の曲のデータで再生されるのを防ぐ）"""
+        self.events = []
+        self.key_event_count = 0
+        self.midi_info = None
+        self.play_btn.config(state='disabled')
+        self.info_text.delete('1.0', tk.END)
+        self.track_tree.delete(*self.track_tree.get_children())
 
     # ------------------------------------------------------------------
     # 音域調整
     # ------------------------------------------------------------------
 
+    def _refresh_shift(self) -> None:
+        """自動調整の設定に従ってシフト量を決め直す"""
+        if self.auto_transpose.get():
+            base_mapping = self._base_mapping()
+            shift, logs = analyze_midi_range(
+                self.events, min(base_mapping), max(base_mapping)
+            )
+            self.log(*logs)
+        else:
+            shift = 0
+            self.log("元のメジャーで再生します（シフトなし）")
+        self._apply_shift(shift)
+
+    def _apply_shift(self, shift: int) -> None:
+        """シフト量をマッピングと表示に反映する（再生中なら次の再生開始から有効）"""
+        self.current_shift = shift
+        self.note_to_key, logs = apply_octave_shift(shift, self._base_mapping())
+        self.log(*logs)
+        self.key_event_count = sum(
+            event['type'] == 'press' and event['note'] in self.note_to_key
+            for event in self.events
+        )
+        self._display_midi_info()
+        self._update_transpose_status()
+
     def on_transpose_toggle(self) -> None:
         if self.midi_file:
-            self.log("音域設定を変更しました。ファイルを再解析します...")
-            self.analyze_file()
+            self.log("音域設定を変更しました。")
+            self._refresh_shift()
 
     def manual_shift(self, semitones: int) -> None:
-        self.current_shift += semitones
-        self.log(f"手動シフト: {self.current_shift // 12:+d}オクターブ ({self.current_shift:+d}半音)")
-        if self.midi_file:
-            self.auto_transpose.set(False)
-            self.note_to_key, logs = apply_octave_shift(
-                self.current_shift, self._base_mapping()
-            )
-            for msg in logs:
-                self.log(msg)
-            self.key_sequence = convert_to_key_sequence(self.midi_file, self.note_to_key)
-            self._update_transpose_status()
-            self.log(f"手動調整完了：{len(self.key_sequence)}個のキーイベント")
+        if not self.midi_file:
+            return
+        self.auto_transpose.set(False)
+        shift = self.current_shift + semitones
+        self.log(f"手動シフト: {shift // 12:+d}オクターブ ({shift:+d}半音)")
+        self._apply_shift(shift)
+        self.log(f"手動調整完了：{self.key_event_count}個のキーイベント")
 
     def reset_shift(self) -> None:
-        self.current_shift = 0
-        self.log("シフトをリセットしました")
         if self.midi_file:
-            if self.auto_transpose.get():
-                self.analyze_file()
-            else:
-                self.note_to_key, _ = apply_octave_shift(0, self._base_mapping())
-                self.key_sequence = convert_to_key_sequence(self.midi_file, self.note_to_key)
-                self._update_transpose_status()
+            self.log("シフトをリセットしました")
+            self._refresh_shift()
 
     def _update_transpose_status(self) -> None:
         if self.auto_transpose.get():
@@ -426,239 +452,165 @@ class MidiPlayerUI:
     # ------------------------------------------------------------------
 
     def toggle_play(self) -> None:
-        if not self.key_sequence:
-            messagebox.showwarning("警告", "まずMIDIファイルを解析してください。")
-            return
         if self.player.is_playing:
             self._pause()
-        else:
+        elif self.key_event_count:
             self._start()
+        else:
+            messagebox.showwarning("警告", "演奏できるMIDIファイルを読み込んでください。")
+
+    def _stop_player(self) -> bool:
+        """再生スレッドを止め、処理待ちの古い通知を破棄する。停止できたら True"""
+        if not self.player.stop_and_release():
+            self.log("前の再生処理が停止しなかったため、操作を中止しました。")
+            self._show_stopped()
+            return False
+        # 残った進捗や完了通知が、リセット後や次の曲に反映されるのを防ぐ
+        while not self._player_events.empty():
+            self._player_events.get_nowait()
+        return True
+
+    def _show_stopped(self) -> None:
+        """停止中の表示に切り替える"""
+        self.play_btn.config(text="▶ PLAY")
+        self.overlay.set_play_button_text("▶ 再生")
+        self.update_playlist_display()
+
+    def _set_progress(self, percent: float) -> None:
+        self.progress_var.set(percent)
+        self.overlay.set_progress(percent)
 
     def _start(self) -> None:
-        if self.player.play_thread and self.player.play_thread.is_alive():
+        position = self.player.position
+        speed = self._speed()
+        if not self.player.start(self.events, self.note_to_key, self.muted_tracks, speed):
             return
-        self.player.is_playing = True
         self.play_btn.config(text="⏸ PAUSE")
         self.reset_btn.config(state='normal')
 
-        if not self.overlay.is_open():
-            self.overlay.create(os.path.basename(self.midi_file or ""), speed=self.speed_var.get())
-        else:
-            self.overlay.set_filename(os.path.basename(self.midi_file or ""))
+        filename = os.path.basename(self.midi_file or "")
+        if self.overlay.is_open():
+            self.overlay.set_filename(filename)
             self.overlay.set_play_button_text("⏸ 停止")
+        else:
+            self.overlay.create(filename, speed=speed)
+            self.overlay.set_progress(self.progress_var.get())
 
         self.update_playlist_display()
-        self.player.start(
-            midi_file=self.midi_file,
-            note_to_key=self.note_to_key,
-            muted_tracks=self.muted_tracks,
-            speed=self.speed_var.get(),
-            key_sequence=self.key_sequence,
-        )
 
         if self.root.state() == 'normal':
             self.root.withdraw()
             self.root.after(100, self.root.iconify)
 
-        pos = self.player.current_event_index
-        self.log("再生を開始しました。" if pos == 0 else f"再生を再開しました。(位置: {pos})")
+        self.log(
+            "再生を開始しました。" if position == 0
+            else f"再生を再開しました。(位置: {position:.1f}秒)"
+        )
 
     def _pause(self) -> None:
-        self.player.pause()
-        self.play_btn.config(text="▶ PLAY")
-        if self.overlay.is_open():
-            self.overlay.set_play_button_text("▶ 再生")
-        self.update_playlist_display()
-        self.log(f"再生を一時停止しました。(位置: {self.player.current_event_index})")
+        if not self._stop_player():
+            return
+        self._show_stopped()
+        self.log(f"再生を一時停止しました。(位置: {self.player.position:.1f}秒)")
 
     def reset_play(self) -> None:
-        was_playing = self.player.is_playing
-        self.player.reset()
-        self.progress_var.set(0)
-        if self.overlay.is_open():
-            self.overlay.set_progress(0)
-        self.play_btn.config(text="▶ PLAY", state='normal')
-        self.update_playlist_display()
+        if not self._stop_player():
+            return
+        self._speed_was_playing = False
+        self.player.position = 0.0
+        self._set_progress(0)
+        self._show_stopped()
         self.log("再生位置をリセットしました。")
-
-    def stop_play(self) -> None:
-        """エラー時など内部から呼ぶ停止処理"""
-        self.player.is_playing = False
-        self.player.current_event_index = 0
-        self.player.seek_target_time = None
-        self.play_btn.config(text="▶ PLAY", state='normal')
-        self.reset_btn.config(state='disabled')
-        self.progress_var.set(0)
-        if self.root.state() != 'normal':
-            self.root.deiconify()
-        self.overlay.destroy()
-        self.update_playlist_display()
-        self.log("再生を停止しました。")
 
     def _on_player_error(self, msg: str) -> None:
         self.log(msg)
-        self.stop_play()
-
-    def on_playlist_double_click(self, event) -> None:
-        """プレイリストのダブルクリックで曲を選択（再生中なら停止してから切り替え）"""
-        sel = self.playlist_tree.selection()
-        if not sel:
-            return
-        item = sel[0]
-        # Treeview内のアイテム順序からインデックスを取得
-        all_items = self.playlist_tree.get_children()
-        try:
-            clicked_index = list(all_items).index(item)
-        except ValueError:
-            return
-
-        if clicked_index == self.playlist_mgr.current_index:
-            return  # 既に選択中
-
-        was_playing = self.player.is_playing
-        if was_playing:
-            self.player.stop_and_release()
-
-        self.player.current_event_index = 0
-        self.player.seek_target_time = None
-
-        self.playlist_mgr.current_index = clicked_index
-        self.midi_file = self.playlist_mgr.current_file
-        if self.midi_file:
-            self.file_path_var.set(self.midi_file)
-        self.analyze_file()
-        self.progress_var.set(0)
-        if self.overlay.is_open():
-            self.overlay.set_progress(0)
-        self.update_playlist_display()
-        self.log(f"選択: {os.path.basename(self.midi_file or '')}")
-
-    def shuffle_playlist(self) -> None:
-        """プレイリストをシャッフルする"""
-        if not self.playlist_mgr.playlist:
-            return
-        self.playlist_mgr.shuffle()
-        self.midi_file = self.playlist_mgr.current_file
-        if self.midi_file:
-            self.file_path_var.set(self.midi_file)
-        self.analyze_file()
-        self.progress_var.set(0)
-        if self.overlay.is_open():
-            self.overlay.set_progress(0)
-        self.update_playlist_display()
-        self.log("プレイリストをシャッフルしました。")
+        self._stop_player()
+        self.player.position = 0.0
+        self.reset_btn.config(state='disabled')
+        self._set_progress(0)
+        if self.root.state() != 'normal':
+            self.root.deiconify()
+        self.overlay.destroy()
+        self._show_stopped()
+        self.log("再生を停止しました。")
 
     # ------------------------------------------------------------------
     # プレイリスト操作
     # ------------------------------------------------------------------
 
+    def on_playlist_double_click(self, event) -> None:
+        """プレイリストのダブルクリックで曲を選択（再生中なら停止してから切り替え）"""
+        item = self.playlist_tree.identify_row(event.y)
+        if not item:
+            return
+        clicked_index = self.playlist_tree.index(item)
+        if clicked_index == self.playlist_mgr.current_index:
+            return  # 既に選択中
+
+        if not self._stop_player():
+            return
+        self.playlist_mgr.current_index = clicked_index
+        self._load_current()
+        self.log(f"選択: {os.path.basename(self.midi_file or '')}")
+
+    def shuffle_playlist(self) -> None:
+        """プレイリストをシャッフルする（再生中なら新しい先頭の曲から再生を続ける）"""
+        if not self.playlist_mgr.is_multi():
+            return
+        was_playing = self.player.is_playing
+        if not self._stop_player():
+            return
+        self.playlist_mgr.shuffle()
+        self._load_current(play=was_playing)
+        self.log("プレイリストをシャッフルしました。")
+
     def play_next(self, auto_play: bool = False) -> None:
+        self._move_song(self.playlist_mgr.go_next, "次の曲", auto_play)
+
+    def play_previous(self) -> None:
+        self._move_song(self.playlist_mgr.go_previous, "前の曲")
+
+    def _move_song(self, move, label: str, auto_play: bool = False) -> None:
+        if not self.playlist_mgr.playlist:
+            return
         was_playing = self.player.is_playing or auto_play
         # 旧スレッドの停止後に解放することで、停止処理中に押されたキーも
         # 次の曲へ持ち越さない。
-        stopped = self.player.stop_and_release()
-        if not stopped:
-            self.log("前の再生処理が停止しなかったため、次の曲の再生を中止しました。")
+        if not self._stop_player():
             return
-
-        self.player.current_event_index = 0
-        self.player.seek_target_time = None
-
-        self.midi_file = self.playlist_mgr.go_next()
-        if self.midi_file:
-            self.file_path_var.set(self.midi_file)
-        self.analyze_file()
-        self.progress_var.set(0)
-        if self.overlay.is_open():
-            self.overlay.set_progress(0)
-        self.update_playlist_display()
-        self.log(f"次の曲: {os.path.basename(self.midi_file or '')}")
-
-        if self.key_sequence and was_playing:
-            self._start()
-
-    def play_previous(self) -> None:
-        was_playing = self.player.is_playing
-        stopped = self.player.stop_and_release()
-        if not stopped:
-            self.log("前の再生処理が停止しなかったため、前の曲への移動を中止しました。")
-            return
-
-        self.player.current_event_index = 0
-        self.player.seek_target_time = None
-
-        self.midi_file = self.playlist_mgr.go_previous()
-        if self.midi_file:
-            self.file_path_var.set(self.midi_file)
-        self.analyze_file()
-        self.progress_var.set(0)
-        if self.overlay.is_open():
-            self.overlay.set_progress(0)
-        self.update_playlist_display()
-        self.log(f"前の曲: {os.path.basename(self.midi_file or '')}")
-
-        if self.key_sequence and was_playing:
-            self._start()
+        self.log(f"{label}: {os.path.basename(move())}")
+        self._load_current(play=was_playing)
 
     def on_playback_finished(self) -> None:
         """再生完了時のコールバック"""
-        self.player.is_playing = False
         if self.playlist_mgr.is_multi():
             self.log("曲が終了しました。次の曲を再生します。")
             self.play_next(auto_play=True)
-        else:
-            self.progress_var.set(100)
-            if self.overlay.is_open():
-                self.overlay.set_progress(100)
-            self.play_btn.config(text="▶ PLAY")
-            if self.overlay.is_open():
-                self.overlay.set_play_button_text("▶ 再生")
+        elif self._stop_player():
+            self._set_progress(100)
+            self._show_stopped()
             self.log("再生が完了しました。")
 
     # ------------------------------------------------------------------
-    # シーク・プログレス
+    # シーク
     # ------------------------------------------------------------------
 
     def on_progress_click(self, event) -> None:
-        if not self.key_sequence:
+        bar_width = event.widget.winfo_width()
+        if not self.key_event_count or bar_width <= 0:
             return
-        widget = event.widget
-        bar_width = widget.winfo_width()
-        if bar_width <= 0:
-            return
-        percent = max(0.0, min(100.0, (event.x / bar_width) * 100))
-        total_duration = self.key_sequence[-1]['time'] if self.key_sequence else 0
-        if total_duration <= 0:
-            return
+        percent = max(0.0, min(100.0, event.x / bar_width * 100))
+        # 進捗表示と同じ基準（最後のイベント時刻）で位置を求める
+        target_time = percent / 100 * self.events[-1]['time']
 
-        target_time = (percent / 100.0) * total_duration
         was_playing = self.player.is_playing
-
-        self.player.seek(target_time)
-        self.progress_var.set(percent)
-        if self.overlay.is_open():
-            self.overlay.set_progress(percent)
-        self.log(f"シーク: {target_time:.1f}秒 ({percent:.0f}%)")
-
-        if was_playing:
-            self.play_btn.config(text="▶ PLAY")
-            if self.overlay.is_open():
-                self.overlay.set_play_button_text("▶ 再生")
-            self._seek_resume_retry(5)
-
-    def _seek_resume_retry(self, retries_left: int) -> None:
-        if retries_left <= 0:
-            self.log("シーク後の再開に失敗しました。手動で再生してください。")
+        if not self._stop_player():
             return
-        if self.player.play_thread and self.player.play_thread.is_alive():
-            self.root.after(100, self._seek_resume_retry, retries_left - 1)
-        else:
+        self.player.position = target_time
+        self._set_progress(percent)
+        self.log(f"シーク: {target_time:.1f}秒 ({percent:.0f}%)")
+        if was_playing:
             self._start()
-
-    def _update_progress(self, percent: float) -> None:
-        self.progress_var.set(percent)
-        if self.overlay.is_open():
-            self.overlay.set_progress(percent)
 
     # ------------------------------------------------------------------
     # オーバーレイ
@@ -675,41 +627,16 @@ class MidiPlayerUI:
 
     def _on_overlay_speed_drag_start(self) -> None:
         """速度スライダーのドラッグ開始時に再生を停止"""
-        # 進行中のresume retryをキャンセル
-        self._speed_resume_id = None
         self._speed_was_playing = self.player.is_playing
-        if self.player.is_playing:
-            self.player.pause()
-            self._release_all_keys()
-        self.play_btn.config(text="▶ PLAY")
-        if self.overlay.is_open():
-            self.overlay.set_play_button_text("▶ 再生")
+        if self._speed_was_playing and self._stop_player():
+            self._show_stopped()
 
     def _on_overlay_speed_change(self, speed: float) -> None:
         """速度スライダーのリリース時に新しい速度で再生を再開"""
         self.speed_var.set(speed)
-        if self.key_sequence and self._speed_was_playing:
-            # 一意のIDでポーリング開始（ドラッグ再開で古いポーリングはキャンセルされる）
-            resume_id = object()
-            self._speed_resume_id = resume_id
-            self._speed_resume_retry(resume_id, 10)
-        else:
-            self._speed_was_playing = False
-
-    def _speed_resume_retry(self, resume_id, retries_left: int) -> None:
-        """再生スレッドが終了するまでポーリングし、終了後に再開"""
-        if self._speed_resume_id is not resume_id:
-            return  # 新しいドラッグが始まったのでこのポーリングはキャンセル
-        if retries_left <= 0:
-            self._speed_resume_id = None
-            self._speed_was_playing = False
-            self._start()
-            return
-        if self.player.play_thread and self.player.play_thread.is_alive():
-            self.root.after(30, self._speed_resume_retry, resume_id, retries_left - 1)
-        else:
-            self._speed_resume_id = None
-            self._speed_was_playing = False
+        resume = self._speed_was_playing or self.player.is_playing
+        self._speed_was_playing = False
+        if resume and self._stop_player():
             self._start()
 
     # ------------------------------------------------------------------
@@ -717,14 +644,10 @@ class MidiPlayerUI:
     # ------------------------------------------------------------------
 
     def on_track_double_click(self, event) -> None:
-        if not self.track_tree.selection():
+        item = self.track_tree.identify_row(event.y)
+        if not item:
             return
-        item = self.track_tree.selection()[0]
-        track_text = self.track_tree.item(item, 'text')
-        try:
-            track_number = int(track_text.replace('Track ', ''))
-        except ValueError:
-            return
+        track_number = int(self.track_tree.item(item, 'text').removeprefix('Track '))
 
         if track_number in self.muted_tracks:
             self.muted_tracks.remove(track_number)
@@ -735,17 +658,14 @@ class MidiPlayerUI:
             status = "MUTED"
             self.log(f"トラック {track_number} をミュートしました")
 
-        values = list(self.track_tree.item(item, 'values'))
-        values[4] = status
-        self.track_tree.item(item, values=values)
+        self.track_tree.set(item, 'muted', status)
 
     # ------------------------------------------------------------------
     # 表示更新
     # ------------------------------------------------------------------
 
     def update_playlist_display(self) -> None:
-        for item in self.playlist_tree.get_children():
-            self.playlist_tree.delete(item)
+        self.playlist_tree.delete(*self.playlist_tree.get_children())
         for filename, status, is_current in self.playlist_mgr.get_display_items(
             self.player.is_playing
         ):
@@ -753,17 +673,18 @@ class MidiPlayerUI:
             if is_current:
                 self.playlist_tree.selection_set(item)
                 self.playlist_tree.focus(item)
+                self.playlist_tree.see(item)
 
     def _display_midi_info(self) -> None:
         if not self.midi_info:
             return
-        mapped_notes = sorted(self.note_to_key.keys())
         note_range = (
-            f"{midi_to_note_name(mapped_notes[0])}-{midi_to_note_name(mapped_notes[-1])}"
-            if mapped_notes else "なし"
+            f"{midi_to_note_name(min(self.note_to_key))}-"
+            f"{midi_to_note_name(max(self.note_to_key))}"
+            if self.note_to_key else "なし"
         )
         bpm_info = str(self.midi_info['bpm'])
-        if self.midi_info.get('bpm_changes', 1) > 1:
+        if self.midi_info['bpm_changes']:
             bpm_info += f" (平均, {self.midi_info['bpm_changes']}回変化)"
         text = (
             f"ファイル名: {self.midi_info['filename']}\n"
@@ -772,9 +693,9 @@ class MidiPlayerUI:
             f"総時間: {self.midi_info['total_time']:.2f} 秒\n"
             f"トラック数: {self.midi_info['track_count']}\n"
             f"時間分解能: {self.midi_info['ticks_per_beat']} ticks/beat\n"
-            f"キーイベント数: {len(self.key_sequence)}\n"
+            f"キーイベント数: {self.key_event_count}\n"
             f"対応音域: {note_range} "
-            f"({'FFXIVモード' if self.play_mode.get() == 'ffxiv' else 'フルパワーモード'})\n"
+            f"({self._mode_name()})\n"
         )
         self.info_text.delete(1.0, tk.END)
         self.info_text.insert(1.0, text)
@@ -782,11 +703,9 @@ class MidiPlayerUI:
     def _display_track_info(self) -> None:
         if not self.midi_info:
             return
-        for item in self.track_tree.get_children():
-            self.track_tree.delete(item)
         displayed = 0
         for track in self.midi_info['tracks']:
-            if not track['has_notes'] or track['note_count'] == 0:
+            if track['note_count'] == 0:
                 continue
             instruments_str = ', '.join(track['instruments']) if track['instruments'] else 'なし'
             muted_str = "MUTED" if track['track_number'] in self.muted_tracks else "ON"
@@ -805,24 +724,21 @@ class MidiPlayerUI:
         self.log(f"音符を含むトラック: {displayed}/{self.midi_info['track_count']}個")
 
     def _update_speed_label(self, *args) -> None:
-        self.speed_label.config(text=f"{self.speed_var.get():.1f}x")
+        self.speed_label.config(text=f"{self._speed():.1f}x")
+
+    def _speed(self) -> float:
+        """表示と同じ0.1刻みの再生速度"""
+        return round(self.speed_var.get(), 1)
 
     # ------------------------------------------------------------------
     # ユーティリティ
     # ------------------------------------------------------------------
 
-    def _release_all_keys(self) -> None:
-        self.player._release_all_keys()
-
-    def log(self, message: str) -> None:
+    def log(self, *messages: str) -> None:
         timestamp = time.strftime("%H:%M:%S")
-        self.status_text.insert(tk.END, f"[{timestamp}] {message}\n")
+        self.status_text.insert(
+            tk.END, ''.join(f"[{timestamp}] {message}\n" for message in messages)
+        )
+        # 長時間再生でログが際限なく増えないよう、古い行を捨てる
+        self.status_text.delete('1.0', f'end-{MAX_LOG_LINES + 1}l')
         self.status_text.see(tk.END)
-        self.root.update_idletasks()
-
-    def __del__(self) -> None:
-        try:
-            if hasattr(self, 'hotkeys'):
-                self.hotkeys.stop()
-        except Exception:
-            pass

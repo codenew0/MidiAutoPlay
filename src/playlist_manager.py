@@ -30,8 +30,10 @@ class PlaylistManager:
         返り値: 読み込んだファイル数（0 の場合はMIDIファイルなし）
         """
         midi_files: list[str] = []
+        # フォルダ名の [ ] などがワイルドカードとして扱われないようにする
+        folder = glob.escape(folder_path)
         for ext in ('*.mid', '*.midi'):
-            midi_files.extend(glob.glob(os.path.join(folder_path, ext)))
+            midi_files.extend(glob.glob(os.path.join(folder, ext)))
 
         if not midi_files:
             return 0

@@ -2,16 +2,16 @@
 
 import time
 import threading
-from collections import Counter
+from bisect import bisect_left
 from pynput.keyboard import Controller, Key, KeyCode
 
-from src.constants import ALL_KEYS
-from src.midi_analyzer import build_raw_events, midi_to_note_name
+from src.constants import FULL_POWER_NOTE_TO_KEY
+from src.midi_analyzer import midi_to_note_name
 
 
 class MidiPlayer:
     """
-    MIDIのキーシーケンスをキーボード入力として送出するエンジン。
+    MIDIイベントをキーボード入力として送出するエンジン。
     UI から独立しており、コールバック経由で状態を通知する。
     """
 
@@ -20,9 +20,10 @@ class MidiPlayer:
         self.is_playing = False
         self.play_thread: threading.Thread | None = None
 
-        # 再生位置管理
-        self.current_event_index = 0   # 現在のイベントインデックス
-        self.seek_target_time: float | None = None  # シーク先の時間（秒）
+        # 再生位置（秒、等速換算）。ミュート変更でイベント数が変わっても
+        # ずれないよう、インデックスではなく時刻で保持する。
+        # 再生中は再生スレッドが、停止中は UI 側が更新する。
+        self.position: float = 0.0
 
         # コールバック（UI 側でセットする）
         self.on_status_update = None    # fn(message: str)
@@ -34,69 +35,53 @@ class MidiPlayer:
     # 公開API
     # ------------------------------------------------------------------
 
-    def start(self, midi_file: str, note_to_key: dict, muted_tracks: set,
-              speed: float, key_sequence: list) -> None:
-        """再生を開始する（別スレッドで実行）"""
-        if self.play_thread and self.play_thread.is_alive():
-            return
+    def start(self, events: list[dict], note_to_key: dict,
+              muted_tracks: set, speed: float) -> bool:
+        """現在位置から再生を開始する（別スレッドで実行）。開始できたら True"""
+        if self._is_thread_alive():
+            return False
 
+        duration = events[-1]['time'] if events else 0.0
+        audible = [event for event in events if event['track'] not in muted_tracks]
         self.is_playing = True
         self.play_thread = threading.Thread(
-            target=self._play_sequence,
-            args=(midi_file, note_to_key, muted_tracks, speed, key_sequence),
+            target=self._play_events,
+            args=(audible, note_to_key, speed, duration),
             daemon=True,
         )
         self.play_thread.start()
-
-    def pause(self) -> None:
-        """再生を一時停止する"""
-        self.is_playing = False
-
-    def reset(self) -> None:
-        """再生位置を先頭に戻す"""
-        self.stop_and_release()
-        self.current_event_index = 0
-        self.seek_target_time = None
-
-    def seek(self, target_time: float) -> None:
-        """指定秒数にシークする（再生中なら一旦停止が必要）"""
-        self.is_playing = False
-        self.seek_target_time = target_time
-        self.current_event_index = -1  # -1 でシーク時間を使うことを示す
-        self._release_all_keys()
-
-    def wait_for_stop(self, timeout: float = 0.5) -> None:
-        """再生スレッドが停止するのを待つ"""
-        if self.play_thread and self.play_thread.is_alive():
-            self.play_thread.join(timeout=timeout)
+        return True
 
     def stop_and_release(self, timeout: float = 1.0) -> bool:
-        """再生スレッドを停止し、その終了後に全キーを確実に解放する。"""
+        """
+        再生スレッドを停止し、その終了後に全キーを確実に解放する。
+        再生位置は維持される。スレッドが終了していれば True
+        """
         self.is_playing = False
-        self.wait_for_stop(timeout=timeout)
+        if self._is_thread_alive():
+            self.play_thread.join(timeout=timeout)
 
         # 停止要求直前に再生スレッドがキーを押す競合を防ぐため、join 後に
         # 改めて全キーを解放する。
         self._release_all_keys()
-        return not (self.play_thread and self.play_thread.is_alive())
+        return not self._is_thread_alive()
 
     # ------------------------------------------------------------------
     # 内部処理
     # ------------------------------------------------------------------
 
+    def _is_thread_alive(self) -> bool:
+        return self.play_thread is not None and self.play_thread.is_alive()
+
     def _release_all_keys(self) -> None:
-        special_keys = [
-            *[KeyCode.from_vk(vk) for vk in range(0x7C, 0x88)],
-            *[KeyCode.from_vk(vk) for vk in range(0x60, 0x6A)],
-            *[KeyCode.from_vk(vk) for vk in (0x6E, 0x6B, 0x6D, 0x6A)],
-            KeyCode.from_vk(0x2D, _flags=1),
-            KeyCode.from_vk(0x0D, _flags=1),
-        ]
-        for key in [*ALL_KEYS, *special_keys, Key.shift, Key.ctrl, Key.space]:
-            try:
-                self.keyboard.release(key)
-            except Exception:
-                pass
+        for key in _ALL_KEYS:
+            self._release_quietly(key)
+
+    def _release_quietly(self, key) -> None:
+        try:
+            self.keyboard.release(key)
+        except Exception:
+            pass
 
     def _emit_status(self, msg: str) -> None:
         if self.on_status_update:
@@ -106,163 +91,112 @@ class MidiPlayer:
         if self.on_progress_update:
             self.on_progress_update(percent)
 
-    def _play_sequence(self, midi_file: str, note_to_key: dict,
-                       muted_tracks: set, speed: float, key_sequence: list) -> None:
+    def _play_events(self, events: list[dict], note_to_key: dict,
+                     speed: float, duration: float) -> None:
         """バックグラウンドスレッドで実行される再生ループ"""
-        currently_pressed: Counter[object] = Counter()
+        # 押下中の物理キー -> (押しているキー定義, 重なっている音の数)
+        currently_pressed: dict[object, tuple[object, int]] = {}
 
         try:
-            all_events = build_raw_events(midi_file, muted_tracks, note_to_key)
-            total_duration = all_events[-1]['time'] if all_events else 0
+            start_index = bisect_left(events, self.position, key=lambda e: e['time'])
+            play_start = time.perf_counter() - self.position / speed
 
-            # 開始インデックスと開始オフセットを決定
-            if self.current_event_index == -1 and self.seek_target_time is not None:
-                seek_time = self.seek_target_time
-                self.seek_target_time = None
-                lo, hi = 0, len(all_events)
-                while lo < hi:
-                    m = (lo + hi) // 2
-                    if all_events[m]['time'] < seek_time:
-                        lo = m + 1
-                    else:
-                        hi = m
-                self.current_event_index = lo
-                start_offset = seek_time
-                self._emit_status(
-                    f"シーク位置 {self.current_event_index}/{len(all_events)} から再開 "
-                    f"({start_offset:.2f}秒)"
-                )
-            elif 0 < self.current_event_index < len(all_events):
-                start_offset = all_events[self.current_event_index]['time']
-                self._emit_status(
-                    f"位置 {self.current_event_index}/{len(all_events)} から再開 "
-                    f"({start_offset:.2f}秒)"
-                )
-            else:
-                start_offset = 0.0
-                self.current_event_index = 0
-
-            play_start = time.time() - (start_offset / speed)
-
-            for i in range(self.current_event_index, len(all_events)):
-                if not self.is_playing:
-                    if self.current_event_index != -1:
-                        self.current_event_index = i
-                    break
-
-                event = all_events[i]
+            for i in range(start_index, len(events)):
+                event = events[i]
                 target_time = event['time'] / speed
-                wait = target_time - (time.time() - play_start)
-                while wait > 0 and self.is_playing:
+                while self.is_playing:
+                    wait = target_time - (time.perf_counter() - play_start)
+                    if wait <= 0:
+                        break
                     time.sleep(min(wait, 0.01))
-                    wait = target_time - (time.time() - play_start)
 
+                self.position = event['time']
                 if not self.is_playing:
-                    if self.current_event_index != -1:
-                        self.current_event_index = i
-                    break
+                    return
 
-                key = note_to_key.get(event['note'])
-                if not key:
+                shortcut = note_to_key.get(event['note'])
+                if shortcut is None:
                     continue
 
-                note_name = midi_to_note_name(event['note'])
-                action = self._send_key(event['type'], key, currently_pressed)
+                action = self._send_key(event['type'], shortcut, currently_pressed)
 
                 pressed_display = ' + '.join(
-                    sorted(self._key_label(key) for key in currently_pressed.keys())
+                    sorted(str(key) for key in currently_pressed)
                 ) or 'なし'
-                track_info = f"Track{event['track']}"
                 self._emit_status(
-                    f"{event['time']:.3f}s | {action} {key}({note_name}) "
-                    f"[{track_info}] | 現在押下: {pressed_display}"
+                    f"{event['time']:.3f}s | {action} {shortcut}"
+                    f"({midi_to_note_name(event['note'])}) "
+                    f"[Track{event['track']}] | 現在押下: {pressed_display}"
                 )
+                if duration > 0:
+                    self._emit_progress(event['time'] / duration * 100)
 
-                progress = (event['time'] / total_duration * 100) if total_duration > 0 else 0
-                self._emit_progress(progress)
-
-            else:
-                # for ループが最後まで回った = 最後まで再生完了
-                if self.is_playing:
-                    self.current_event_index = len(all_events)
-
-            # 最後まで再生した場合は次の曲へ
-            if self.is_playing and self.current_event_index >= len(all_events):
-                self.current_event_index = 0
+            # 最後まで再生した場合は先頭に戻して通知
+            if self.is_playing:
+                self.position = 0.0
                 if self.on_playback_finished:
                     self.on_playback_finished()
 
         except Exception as e:
-            self._release_all_keys()
             if self.on_error:
                 self.on_error(f"再生中にエラーが発生しました: {e}")
         finally:
-            for key in list(currently_pressed.keys()):
-                try:
-                    self.keyboard.release(key)
-                except Exception:
-                    pass
-
-    @staticmethod
-    def _resolve_key(key):
-        if isinstance(key, tuple) and key[0] == 'vk':
-            return KeyCode.from_vk(key[1])
-        if isinstance(key, tuple) and key[0] == 'vk_ext':
-            return KeyCode.from_vk(key[1], _flags=1)
-        return key
+            for key in currently_pressed:
+                self._release_quietly(key)
 
     @staticmethod
     def _key_parts(shortcut) -> tuple:
+        """キー定義を (修飾キー or None, 通常キー) に変換する"""
         if not isinstance(shortcut, tuple):
-            return (shortcut,)
-        if shortcut[0] in ('vk', 'vk_ext'):
-            return (MidiPlayer._resolve_key(shortcut),)
-        modifier, key = shortcut
-        modifier_keys = {
-            'shift': Key.shift,
-            'ctrl': Key.ctrl,
-            'space': Key.space,
-        }
-        modifier_key = modifier_keys[modifier]
-        return modifier_key, MidiPlayer._resolve_key(key)
+            return None, shortcut
+        kind, value = shortcut
+        if kind == 'ctrl':
+            return Key.ctrl, MidiPlayer._key_parts(value)[1]
+        if kind == 'vk_ext':
+            return None, KeyCode.from_vk(value, _flags=1)
+        return None, KeyCode.from_vk(value)
 
-    @staticmethod
-    def _key_label(key) -> str:
-        if key == Key.shift:
-            return 'Shift'
-        if key == Key.ctrl:
-            return 'Ctrl'
-        if key == Key.space:
-            return 'Space'
-        return str(key)
-
-    def _send_key(self, event_type: str, key,
-                  currently_pressed: Counter[object]) -> str:
-        """キーを送信して現在の押下セットを更新。アクション名を返す。"""
-        parts = self._key_parts(key)
-        modifier = parts[0] if len(parts) > 1 else None
-        normal_key = parts[-1]
+    def _send_key(self, event_type: str, shortcut,
+                  currently_pressed: dict[object, tuple[object, int]]) -> str:
+        """キーを送信して現在の押下状態を更新。アクション名を返す。"""
+        modifier, key = self._key_parts(shortcut)
+        owner, count = currently_pressed.get(key, (None, 0))
 
         if event_type == 'press':
-            if currently_pressed[normal_key] == 0:
-                # 修飾キーはショートカットの keydown を発生させる瞬間だけ
-                # 押す。音の長さだけ保持すると、同時に鳴る通常キーまで
-                # Shift/Space付きとして送られてしまう。
+            if owner == shortcut:
+                currently_pressed[key] = (shortcut, count + 1)
+                return "PRESS"
+            # フルパワーモードの低音と高音は、Ctrl の有無だけが違う同じ
+            # 物理キーを使う。もう一方が押下中なら離してから押し直す。
+            if owner is not None:
+                self.keyboard.release(key)
+                del currently_pressed[key]
+            # 修飾キーはショートカットの keydown を発生させる瞬間だけ
+            # 押す。音の長さだけ保持すると、同時に鳴る通常キーまで
+            # Ctrl付きとして送られてしまう。
+            if modifier is not None:
+                self.keyboard.press(modifier)
+            try:
+                self.keyboard.press(key)
+            finally:
                 if modifier is not None:
-                    self.keyboard.press(modifier)
-                try:
-                    self.keyboard.press(normal_key)
-                finally:
-                    if modifier is not None:
-                        self.keyboard.release(modifier)
-            currently_pressed[normal_key] += 1
+                    self.keyboard.release(modifier)
+            currently_pressed[key] = (shortcut, 1)
             return "PRESS"
-        else:  # release
-            if currently_pressed[normal_key] > 1:
-                currently_pressed[normal_key] -= 1
-                return "STILL PRESSED"
-            if currently_pressed[normal_key] == 1:
-                self.keyboard.release(normal_key)
-                currently_pressed.pop(normal_key, None)
-                return "RELEASE"
+
+        # release（もう一方の音にキーを譲った後の release は無視する）
+        if owner != shortcut:
             return "ALREADY RELEASED"
+        if count > 1:
+            currently_pressed[key] = (shortcut, count - 1)
+            return "STILL PRESSED"
+        self.keyboard.release(key)
+        del currently_pressed[key]
+        return "RELEASE"
+
+
+# 停止時に解放する全キー（FFXIVモードのキーはフルパワーモードに含まれる）
+_ALL_KEYS = list(dict.fromkeys([
+    *(MidiPlayer._key_parts(shortcut)[1] for shortcut in FULL_POWER_NOTE_TO_KEY.values()),
+    Key.ctrl,
+]))

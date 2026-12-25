@@ -85,11 +85,11 @@ class OverlayWindow:
     # ------------------------------------------------------------------
 
     def set_filename(self, filename: str) -> None:
-        if self.is_open() and hasattr(self, '_file_label'):
+        if self.is_open():
             self._file_label.config(text=f"♪ {filename}" if filename else "")
 
     def set_play_button_text(self, text: str) -> None:
-        if self.is_open() and hasattr(self, '_play_btn'):
+        if self.is_open():
             self._play_btn.config(text=text)
 
     def set_progress(self, percent: float) -> None:
@@ -99,6 +99,8 @@ class OverlayWindow:
     def set_speed(self, speed: float) -> None:
         if self.speed_var is not None:
             self.speed_var.set(speed)
+            # 変数経由の変更では Scale の command が呼ばれないため表示も更新する
+            self._speed_label.config(text=f"{speed:.1f}x")
 
     # ------------------------------------------------------------------
     # ウィジェット構築
@@ -139,7 +141,6 @@ class OverlayWindow:
         self.progress_var.trace_add(
             'write', lambda *a: _draw_progress(canvas, self.progress_var)
         )
-        self._progress_canvas = canvas
 
         # 速度スライダー
         speed_frame = ttk.Frame(frame)
@@ -148,32 +149,32 @@ class OverlayWindow:
         ttk.Label(speed_frame, text="速度:").pack(side=tk.LEFT, padx=(0, 5))
         self.speed_var = tk.DoubleVar(value=1.0)
         self._speed_dragging = False
-        self._speed_scale = tk.Scale(
+        speed_scale = tk.Scale(
             speed_frame, from_=0.1, to=2.0, variable=self.speed_var,
             orient=tk.HORIZONTAL, resolution=0.1, showvalue=False,
             sliderlength=15, length=200,
             command=self._on_speed_command,
         )
-        self._speed_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+        speed_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
         self._speed_label = ttk.Label(speed_frame, text="1.0x", width=5)
         self._speed_label.pack(side=tk.LEFT)
-        self._speed_scale.bind('<ButtonRelease-1>', self._on_speed_release)
+        speed_scale.bind('<ButtonRelease-1>', self._on_speed_release)
+        speed_scale.bind('<KeyRelease>', self._on_speed_release)
 
     def _on_speed_command(self, value_str) -> None:
         """スライダーが動いた瞬間（最初の動きでpauseを通知）"""
         speed = float(value_str)
-        if hasattr(self, '_speed_label'):
-            self._speed_label.config(text=f"{speed:.1f}x")
+        self._speed_label.config(text=f"{speed:.1f}x")
         if not self._speed_dragging:
             self._speed_dragging = True
             if self._on_speed_drag_start:
                 self._on_speed_drag_start()
 
     def _on_speed_release(self, event) -> None:
-        """スライダーのマウスリリース時に速度変更をコールバックで通知"""
-        self._speed_dragging = False
-        if self.speed_var is None:
+        """スライダー操作の終了時に速度変更をコールバックで通知"""
+        if not self._speed_dragging or self.speed_var is None:
             return
+        self._speed_dragging = False
         if self._on_speed_change:
             self._on_speed_change(self.speed_var.get())
 
@@ -185,8 +186,6 @@ class OverlayWindow:
 def _draw_progress(canvas: tk.Canvas, var: tk.DoubleVar) -> None:
     """Canvas プログレスバーを描画する"""
     try:
-        if not canvas.winfo_exists():
-            return
         canvas.delete('all')
         w = canvas.winfo_width()
         h = canvas.winfo_height()
@@ -196,8 +195,6 @@ def _draw_progress(canvas: tk.Canvas, var: tk.DoubleVar) -> None:
         fill_w = int((percent / 100.0) * w)
         if fill_w > 0:
             canvas.create_rectangle(0, 0, fill_w, h, fill='#4a9eff', outline='')
-        if fill_w < w:
-            canvas.create_rectangle(fill_w, 0, w, h, fill='#e0e0e0', outline='')
         if percent > 0:
             canvas.create_text(w // 2, h // 2, text=f"{percent:.0f}%",
                                 font=('Arial', 9), fill='#333')
